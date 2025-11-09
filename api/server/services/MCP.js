@@ -1,6 +1,7 @@
 const { z } = require('zod');
 const { tool } = require('@langchain/core/tools');
 const { logger } = require('@librechat/data-schemas');
+const sentryLogger = require('~/utils/sentryLogger');
 const {
   Providers,
   StepTypes,
@@ -225,7 +226,7 @@ async function reconnectServer({ res, user, index, signal, serverName, userMCPAu
 async function createMCPTools({ res, user, index, signal, serverName, provider, userMCPAuthMap }) {
   const result = await reconnectServer({ res, user, index, signal, serverName, userMCPAuthMap });
   if (!result || !result.tools) {
-    logger.warn(`[MCP][${serverName}] Failed to reinitialize MCP server.`);
+    sentryLogger.warn(`[MCP][${serverName}] Failed to reinitialize MCP server.`);
     return;
   }
 
@@ -291,7 +292,7 @@ async function createMCPTool({
   }
 
   if (!toolDefinition) {
-    logger.warn(`[MCP][${serverName}][${toolName}] Tool definition not found, cannot create tool.`);
+    sentryLogger.warn(`[MCP][${serverName}][${toolName}] Tool definition not found, cannot create tool.`);
     return;
   }
 
@@ -389,10 +390,34 @@ function createToolInstance({ res, toolName, serverName, toolDefinition, provide
       }
       return result;
     } catch (error) {
-      logger.error(
-        `[MCP][${serverName}][${toolName}][User: ${userId}] Error calling MCP tool:`,
-        error,
-      );
+      // Build comprehensive error context for logging
+      const errorContext = {
+        error: {
+          message: error?.message || 'Unknown error',
+          name: error?.name || error?.constructor?.name || 'Error',
+          type: error?.constructor?.name || 'Error',
+          code: error?.code,
+          status: error?.status || error?.status_code || error?.statusCode,
+          stack: error?.stack,
+        },
+        tool: {
+          name: toolName,
+          serverName: serverName,
+          arguments: toolArguments,
+        },
+        user: {
+          id: userId,
+        },
+        request: {
+          provider: config?.metadata?.provider,
+          model: config?.configurable?.model,
+        },
+      };
+
+      // Log to BOTH Winston (files) and Sentry (monitoring)
+      const message = `[MCP][${serverName}][${toolName}][User: ${userId}] Error calling MCP tool:`;
+      logger.error(message, errorContext);
+      sentryLogger.error(message, errorContext);
 
       /** OAuth error, provide a helpful message */
       const isOAuthError =
@@ -448,7 +473,7 @@ async function getMCPSetupData(userId) {
   try {
     appConnections = (await mcpManager.appConnections?.getAll()) || new Map();
   } catch (error) {
-    logger.error(`[MCP][User: ${userId}] Error getting app connections:`, error);
+    sentryLogger.error(`[MCP][User: ${userId}] Error getting app connections:`, error);
   }
   const userConnections = mcpManager.getUserConnections(userId) || new Map();
   const oauthServers = await mcpServersRegistry.getOAuthServers();

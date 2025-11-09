@@ -1,5 +1,6 @@
 require('events').EventEmitter.defaultMaxListeners = 100;
 const { logger } = require('@librechat/data-schemas');
+const sentryLogger = require('~/utils/sentryLogger');
 const { DynamicStructuredTool } = require('@langchain/core/tools');
 const { getBufferString, HumanMessage } = require('@langchain/core/messages');
 const {
@@ -85,10 +86,133 @@ function createTokenCounter(encoding) {
 }
 
 function logToolError(graph, error, toolId) {
-  logAxiosError({
-    error,
-    message: `[api/server/controllers/agents/client.js #chatCompletion] Tool Error "${toolId}"`,
-  });
+  
+  // Extract MCP information from toolId (format: toolName__mcp__serverName)
+  const mcpDelimiter = '__mcp__';
+  const isMCPTool = toolId && toolId.includes(mcpDelimiter);
+  const userId = graph?.config?.configurable?.user?.id || graph?.config?.configurable?.user_id || 'unknown';
+  
+  let toolName = toolId;
+  let serverName = 'unknown';
+  
+  if (isMCPTool) {
+    const parts = toolId.split(mcpDelimiter);
+    toolName = parts[0] || toolId;
+    serverName = parts[1] || 'unknown';
+  }
+  
+  // Check if it's a schema validation error
+  const isSchemaError = 
+    error?.message?.includes('did not match expected schema') ||
+    error?.message?.includes('Invalid input') ||
+    error?.message?.includes('validation') ||
+    error?.message?.includes('requires the following parameters') ||
+    error?.name === 'ValidationError' ||
+    error?.name === 'ZodError';
+  
+  // Extract detailed information from graph state for debugging
+  const graphMessages = graph?.state?.messages || [];
+  const lastMessage = graphMessages[graphMessages.length - 1];
+  const toolCalls = lastMessage?.tool_calls || lastMessage?.additional_kwargs?.tool_calls || [];
+  const currentToolCall = toolCalls.find(tc => tc?.name === toolId || tc?.id === toolId);
+  
+  // Build comprehensive error context for Sentry
+  const errorContext = {
+    // Error details
+    error: {
+      message: error?.message || 'Unknown error',
+      name: error?.name || error?.constructor?.name || 'Error',
+      type: error?.constructor?.name || 'Error',
+      code: error?.code,
+      status: error?.status || error?.status_code || error?.statusCode,
+      stack: error?.stack,
+    },
+    
+    // Tool information
+    tool: {
+      id: toolId,
+      name: toolName,
+      isMCP: isMCPTool,
+      ...(isMCPTool && { mcpServer: serverName }),
+      // Tool call details
+      callId: currentToolCall?.id,
+      arguments: currentToolCall?.args || currentToolCall?.function?.arguments,
+      argumentsRaw: JSON.stringify(currentToolCall?.args || currentToolCall?.function?.arguments || {}),
+    },
+    
+    // User context
+    user: {
+      id: userId,
+      // Add more user context if available
+      ...(graph?.config?.configurable?.user && {
+        email: graph.config.configurable.user.email,
+        username: graph.config.configurable.user.username,
+      }),
+    },
+    
+    // Request context
+    request: {
+      threadId: graph?.config?.metadata?.thread_id,
+      runId: graph?.config?.metadata?.run_id,
+      conversationId: graph?.config?.metadata?.conversationId,
+      model: graph?.config?.configurable?.model,
+      provider: graph?.config?.metadata?.provider,
+    },
+    
+    // Graph state snapshot
+    graph: {
+      messageCount: graphMessages.length,
+      lastMessageType: lastMessage?.type,
+      lastMessageContent: typeof lastMessage?.content === 'string' 
+        ? lastMessage.content.substring(0, 200) 
+        : JSON.stringify(lastMessage?.content).substring(0, 200),
+      toolCallsCount: toolCalls.length,
+      currentToolCallIndex: toolCalls.findIndex(tc => tc?.name === toolId || tc?.id === toolId),
+      // Full state (truncated for safety)
+      stateSnapshot: graph?.state ? JSON.stringify(graph.state).substring(0, 1000) : null,
+    },
+    
+    // Expected vs Actual (for schema errors)
+    ...(isSchemaError && {
+      schema: {
+        expectedParameters: error?.message?.match(/requires the following parameters: (.+?)(?:\.|$)/)?.[1],
+        receivedArguments: currentToolCall?.args || currentToolCall?.function?.arguments,
+        missingRequired: error?.message?.match(/missing required (?:parameter|field)s?: (.+?)(?:\.|$)/)?.[1],
+      },
+    }),
+    
+    // Additional error metadata
+    metadata: {
+      timestamp: new Date().toISOString(),
+      isSchemaValidationError: isSchemaError,
+      errorSource: 'AgentClient.logToolError',
+    },
+  };
+  
+  // Log with appropriate prefix for both Winston and Sentry
+  // Log to BOTH Winston (files) and Sentry (monitoring)
+  if (isMCPTool) {
+    if (isSchemaError) {
+      const message = `[MCP][${serverName}][${toolName}][User: ${userId}] Schema validation error - Tool input did not match expected schema`;
+      logger.error(message, errorContext);
+      sentryLogger.error(message, errorContext);
+    } else {
+      const message = `[MCP][${serverName}][${toolName}][User: ${userId}] Tool execution error`;
+      logger.error(message, errorContext);
+      sentryLogger.error(message, errorContext);
+    }
+  } else {
+    if (isSchemaError) {
+      const message = `[Tool Schema Validation][${toolName}][User: ${userId}] Tool input did not match expected schema`;
+      logger.error(message, errorContext);
+      sentryLogger.error(message, errorContext);
+    } else {
+      logAxiosError({
+        error,
+        message: `[api/server/controllers/agents/client.js #chatCompletion] Tool Error "${toolId}"`,
+      });
+    }
+  }
 }
 
 class AgentClient extends BaseClient {
@@ -347,7 +471,7 @@ class AgentClient extends BaseClient {
           logger.debug('[AgentClient] Injected MCP instructions for servers:', mcpServers);
         }
       } catch (error) {
-        logger.error('[AgentClient] Failed to inject MCP instructions:', error);
+        sentryLogger.error('[Agent Error][AgentClient] Failed to inject MCP instructions:', error);
       }
     }
 
@@ -414,7 +538,7 @@ class AgentClient extends BaseClient {
       if (error.message === 'Memory processing timeout') {
         logger.warn('[AgentClient] Memory processing timed out after 3 seconds');
       } else {
-        logger.error('[AgentClient] Error processing memory:', error);
+        sentryLogger.error('[Agent Error][AgentClient] Error processing memory:', error);
       }
       return;
     }
@@ -921,15 +1045,87 @@ class AgentClient extends BaseClient {
       if (attachments && attachments.length > 0) {
         this.artifactPromises.push(...attachments);
       }
-      logger.error(
-        '[api/server/controllers/agents/client.js #sendCompletion] Operation aborted',
-        err,
-      );
-      if (!abortController.signal.aborted) {
+      
+      // Build comprehensive error context for Sentry
+      const userId = this.user?.id || this.options?.req?.user?.id || 'unknown';
+      const isGraphRecursionError = err?.name === 'GraphRecursionError' || err?.lc_error_code === 'GRAPH_RECURSION_LIMIT';
+      const isAbortError = abortController.signal.aborted || err?.name === 'AbortError';
+      
+      const errorContext = {
+        // Error details
+        error: {
+          message: err?.message || 'Unknown error',
+          name: err?.name || err?.constructor?.name || 'Error',
+          type: err?.constructor?.name || 'Error',
+          code: err?.code || err?.lc_error_code,
+          stack: err?.stack,
+        },
+        
+        // User context
+        user: {
+          id: userId,
+          ...(this.user && {
+            email: this.user.email,
+            username: this.user.username,
+          }),
+        },
+        
+        // Request context
+        request: {
+          conversationId: this.conversationId,
+          messageId: this.responseMessageId,
+          parentMessageId: this.parentMessageId,
+          model: this.options?.modelOptions?.model,
+          endpoint: this.options?.endpoint,
+        },
+        
+        // Agent context
+        agent: {
+          id: this.options?.agent?.id,
+          name: this.options?.agent?.name,
+          provider: this.options?.agent?.provider,
+        },
+        
+        // Graph/Run context (if available)
+        ...(this.run && {
+          run: {
+            id: this.run.runId,
+            graphId: this.run.Graph?.id,
+            messageCount: this.run.Graph?.state?.messages?.length,
+            recursionDepth: this.run.recursionDepth,
+          },
+        }),
+        
+        // Additional metadata
+        metadata: {
+          timestamp: new Date().toISOString(),
+          isGraphRecursionError,
+          isAbortError,
+          errorSource: 'AgentClient.sendCompletion',
+        },
+      };
+      
+      // Always log with enhanced context, regardless of abort status
+      // Log to BOTH Winston (files) and Sentry (monitoring)
+      if (isGraphRecursionError) {
+        const message = `[Agent Error][${this.options?.agent?.name || 'unknown'}][User: ${userId}] Graph recursion limit reached`;
+        logger.error(message, errorContext);
+        sentryLogger.error(message, errorContext);
+      } else if (!abortController.signal.aborted) {
+        // Real error, not user cancellation
+        const message = `[Agent Error][${this.options?.agent?.name || 'unknown'}][User: ${userId}] Unhandled error type`;
+        logger.error(message, errorContext);
+        sentryLogger.error(message, errorContext);
+      } else {
+        // User-initiated abort - log with less priority (Winston only)
         logger.error(
-          '[api/server/controllers/agents/client.js #sendCompletion] Unhandled error type',
+          '[api/server/controllers/agents/client.js #sendCompletion] Operation aborted',
           err,
         );
+      }
+      
+      // Only add error to contentParts if not a simple user cancellation
+      if (!abortController.signal.aborted) {
         this.contentParts.push({
           type: ContentTypes.ERROR,
           [ContentTypes.ERROR]: `An error occurred while processing the request${err?.message ? `: ${err.message}` : ''}`,

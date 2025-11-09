@@ -1,5 +1,6 @@
 const path = require('path');
 const winston = require('winston');
+const Transport = require('winston-transport');
 require('winston-daily-rotate-file');
 const { redactFormat, redactMessage, debugTraverse, jsonTruncateFormat } = require('./parsers');
 
@@ -43,7 +44,94 @@ const level = () => {
   return isDevelopment ? 'debug' : 'warn';
 };
 
+// Custom format to extract MCP and Tool Validation tags from log messages
+// This must run BEFORE Sentry transport to ensure tags are available
+const extractMCPTags = winston.format((info) => {
+  const message = typeof info.message === 'string' ? info.message : '';
+  
+  // Check for MCP errors
+  if (message.includes('[MCP]')) {
+    info.tags = {
+      ...info.tags,
+      'mcp.error': true,
+    };
+    
+    // Extract server and tool: [MCP][server-name][tool-name]
+    const mcpMatch = message.match(/\[MCP\]\[([^\]]+)\]\[([^\]]+)\]/);
+    if (mcpMatch) {
+      info.tags['mcp.server'] = mcpMatch[1];
+      info.tags['mcp.tool'] = mcpMatch[2];
+    }
+    
+    // Extract user ID
+    const userMatch = message.match(/\[User:\s*([^\]]+)\]/);
+    if (userMatch) {
+      info.user = {
+        ...info.user,
+        id: userMatch[1],
+      };
+    }
+    
+  }
+  
+  // Check for Tool Schema Validation errors
+  if (message.includes('[Tool Schema Validation]')) {
+    info.tags = {
+      ...info.tags,
+      'tool.validation_error': true,
+    };
+    
+    // Extract tool name: [Tool Schema Validation][tool-name]
+    const toolMatch = message.match(/\[Tool Schema Validation\]\[([^\]]+)\]/);
+    if (toolMatch) {
+      info.tags['tool.name'] = toolMatch[1];
+    }
+    
+    // Extract user ID
+    const userMatch = message.match(/\[User:\s*([^\]]+)\]/);
+    if (userMatch) {
+      info.user = {
+        ...info.user,
+        id: userMatch[1],
+      };
+    }
+  }
+  
+  // Check for Agent errors
+  if (message.includes('[Agent Error]')) {
+    info.tags = {
+      ...info.tags,
+      'agent.error': true,
+    };
+    
+    // Extract agent name: [Agent Error][agent-name]
+    const agentMatch = message.match(/\[Agent Error\]\[([^\]]+)\]/);
+    if (agentMatch) {
+      info.tags['agent.name'] = agentMatch[1];
+    }
+    
+    // Check for graph recursion errors
+    if (message.includes('Graph recursion limit reached') || 
+        info.error?.code === 'GRAPH_RECURSION_LIMIT' ||
+        info.error?.name === 'GraphRecursionError') {
+      info.tags['agent.recursion_limit'] = true;
+    }
+    
+    // Extract user ID
+    const userMatch = message.match(/\[User:\s*([^\]]+)\]/);
+    if (userMatch) {
+      info.user = {
+        ...info.user,
+        id: userMatch[1],
+      };
+    }
+  }
+  
+  return info;
+});
+
 const fileFormat = winston.format.combine(
+  extractMCPTags(), // Extract tags FIRST before other processing
   redactFormat(),
   winston.format.timestamp({ format: () => new Date().toISOString() }),
   winston.format.errors({ stack: true }),
@@ -76,6 +164,10 @@ if (useDebugLogging) {
     }),
   );
 }
+
+// Note: Winston transport removed - use sentryLogger for direct Sentry integration
+// The Winston transport was not reliably sending events to Sentry
+// Use require('~/utils/sentryLogger') for errors that need Sentry tracking
 
 const consoleFormat = winston.format.combine(
   redactFormat(),

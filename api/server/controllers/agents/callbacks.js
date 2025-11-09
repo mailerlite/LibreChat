@@ -1,6 +1,7 @@
 const { nanoid } = require('nanoid');
 const { sendEvent } = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
+const sentryLogger = require('~/utils/sentryLogger');
 const { Tools, StepTypes, FileContext } = require('librechat-data-provider');
 const {
   EnvVar,
@@ -15,6 +16,85 @@ const { processFileCitations } = require('~/server/services/Files/Citations');
 const { processCodeOutput } = require('~/server/services/Files/Code/process');
 const { loadAuthValues } = require('~/server/services/Tools/credentials');
 const { saveBase64Image } = require('~/server/services/Files/process');
+
+/**
+ * Detect and log malformed tool calls in model output
+ * @param {string} content - The model's text output
+ * @param {Record<string, unknown>} metadata - Request metadata
+ * @param {StandardGraph} graph - The graph instance
+ */
+function detectMalformedToolCalls(content, metadata, graph) {
+  if (typeof content !== 'string') {
+    return;
+  }
+
+  // DEBUG: Log what content we're checking
+  if (content.includes('python_tag') || content.includes('"type"') || content.includes('function')) {
+    console.log('[DEBUG detectMalformedToolCalls] Checking content:', content.substring(0, 200));
+  }
+
+  // Patterns that indicate a malformed tool call
+  const malformedPatterns = [
+    /<\|python_tag\|>/i,                    // Python tag marker
+    /<\|tool_call\|>/i,                     // Tool call marker
+    /\{"type":\s*"function"/i,              // JSON function object in text
+    /\{[^}]*"name":[^}]*"mcp_/i,           // MCP tool reference in JSON
+    /"parameters":\s*\{[^}]*"conversationId"/i, // Common malformed parameter
+  ];
+
+  const hasMalformedPattern = malformedPatterns.some(pattern => pattern.test(content));
+  
+  if (!hasMalformedPattern) {
+    return;
+  }
+
+  // Extract potential tool calls from the malformed content
+  const toolCallMatches = content.match(/\{[^}]*"type":\s*"function"[^}]*"name":\s*"([^"]+)"[^}]*\}/g);
+  
+  const userId = metadata?.user_id || graph?.config?.configurable?.user?.id || 'unknown';
+  const model = metadata?.model || graph?.config?.configurable?.model || 'unknown';
+  const provider = metadata?.provider || 'unknown';
+  
+  const errorContext = {
+    error: {
+      type: 'MalformedToolCallOutput',
+      message: 'Model generated tool call in incorrect format - not parsed as structured tool call',
+    },
+    model: {
+      provider: provider,
+      name: model,
+    },
+    content: {
+      sample: content.substring(0, 500), // First 500 chars for debugging
+      length: content.length,
+      containsPatterns: malformedPatterns
+        .filter(pattern => pattern.test(content))
+        .map(p => p.source),
+    },
+    toolCalls: {
+      detected: toolCallMatches ? toolCallMatches.length : 0,
+      samples: toolCallMatches ? toolCallMatches.slice(0, 3) : [], // First 3 matches
+    },
+    user: {
+      id: userId,
+    },
+    request: {
+      conversationId: metadata?.thread_id,
+      messageId: metadata?.run_id,
+      provider: provider,
+      model: model,
+    },
+    metadata: {
+      timestamp: new Date().toISOString(),
+      errorSource: 'ModelEndHandler.detectMalformedToolCalls',
+    },
+  };
+
+  // Log to BOTH Winston and Sentry
+  const message = `[Model Output Error][${provider}][${model}][User: ${userId}] Malformed tool call output - Model generated tool calls in text instead of structured format`;
+  logger.warn(message, errorContext);
+  sentryLogger.warn(message, errorContext);
+}
 
 class ModelEndHandler {
   /**
@@ -63,6 +143,20 @@ class ModelEndHandler {
       if (!data.output.content) {
         return;
       }
+      
+      // Detect malformed tool calls in model output before processing
+      const outputContent = data.output.content;
+      if (typeof outputContent === 'string') {
+        detectMalformedToolCalls(outputContent, metadata, graph);
+      } else if (Array.isArray(outputContent)) {
+        // Check each content part
+        for (const part of outputContent) {
+          if (part.type === 'text' && typeof part.text === 'string') {
+            detectMalformedToolCalls(part.text, metadata, graph);
+          }
+        }
+      }
+      
       const stepKey = graph.getStepKey(metadata);
       const message_id = getMessageId(stepKey, graph) ?? '';
       if (message_id) {
@@ -201,6 +295,20 @@ function getDefaultHandlers({ res, aggregateContent, toolEndCallback, collectedU
        * @param {GraphRunnableConfig['configurable']} [metadata] The runnable metadata.
        */
       handle: (event, data, metadata) => {
+        // Detect malformed tool calls in streaming content
+        if (data?.delta?.content) {
+          const deltaContent = data.delta.content;
+          if (Array.isArray(deltaContent)) {
+            for (const part of deltaContent) {
+              if (part.type === 'text' && typeof part.text === 'string') {
+                detectMalformedToolCalls(part.text, metadata, data.graph);
+              }
+            }
+          } else if (typeof deltaContent === 'string') {
+            detectMalformedToolCalls(deltaContent, metadata, data.graph);
+          }
+        }
+        
         if (checkIfLastAgent(metadata?.last_agent_id, metadata?.langgraph_node)) {
           sendEvent(res, { event, data });
         } else if (!metadata?.hide_sequential_outputs) {

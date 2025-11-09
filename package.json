@@ -154,5 +154,8 @@
       "admin/",
       "packages/"
     ]
+  },
+  "dependencies": {
+    "@sentry/node": "^8.55.0"
   }
 }

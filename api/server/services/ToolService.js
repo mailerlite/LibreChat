@@ -1,5 +1,6 @@
 const { sleep } = require('@librechat/agents');
 const { logger } = require('@librechat/data-schemas');
+const sentryLogger = require('~/utils/sentryLogger');
 const { tool: toolFn, DynamicStructuredTool } = require('@langchain/core/tools');
 const {
   getToolkitKey,
@@ -317,10 +318,106 @@ async function processRequiredActions(client, requiredActions) {
     }
 
     const handleToolError = (error) => {
-      logger.error(
-        `tool_call_id: ${currentAction.toolCallId} | Error processing tool ${currentAction.tool}`,
-        error,
-      );
+      // Check if this is an MCP tool
+      const isMCPTool = tool?.mcp === true;
+      const serverName = tool?.mcpRawServerName || 'unknown';
+      const userId = client.req?.user?.id || 'unknown';
+      
+      // Check if it's a schema validation error
+      const isSchemaError = 
+        error.message?.includes('did not match expected schema') ||
+        error.message?.includes('Invalid input') ||
+        error.message?.includes('validation') ||
+        error.message?.includes('requires the following parameters') ||
+        error.name === 'ValidationError' ||
+        error.name === 'ZodError';
+      
+      // Build comprehensive error context for Sentry
+      const errorContext = {
+        // Error details
+        error: {
+          message: error?.message || 'Unknown error',
+          name: error?.name || error?.constructor?.name || 'Error',
+          type: error?.constructor?.name || 'Error',
+          code: error?.code,
+          status: error?.status || error?.status_code || error?.statusCode,
+          stack: error?.stack,
+        },
+        
+        // Tool information
+        tool: {
+          callId: currentAction.toolCallId,
+          name: currentAction.tool,
+          isMCP: isMCPTool,
+          ...(isMCPTool && { mcpServer: serverName }),
+          // Tool input that caused the error
+          input: currentAction.toolInput,
+          inputType: typeof currentAction.toolInput,
+          inputRaw: JSON.stringify(currentAction.toolInput),
+        },
+        
+        // User context
+        user: {
+          id: userId,
+          ...(client.req?.user && {
+            email: client.req.user.email,
+            username: client.req.user.username,
+          }),
+        },
+        
+        // Request context
+        request: {
+          endpoint: client.options?.endpoint,
+          model: client.options?.modelOptions?.model,
+          conversationId: client.conversationId,
+          messageId: client.currentMessages?.[client.currentMessages.length - 1]?.messageId,
+          parentMessageId: client.parentMessageId,
+        },
+        
+        // Expected vs Actual (for schema errors)
+        ...(isSchemaError && {
+          schema: {
+            expectedParameters: error?.message?.match(/requires the following parameters: (.+?)(?:\.|$)/)?.[1],
+            receivedInput: currentAction.toolInput,
+            missingRequired: error?.message?.match(/missing required (?:parameter|field)s?: (.+?)(?:\.|$)/)?.[1],
+          },
+        }),
+        
+        // Additional error metadata
+        metadata: {
+          timestamp: new Date().toISOString(),
+          isSchemaValidationError: isSchemaError,
+          errorSource: 'ToolService.handleToolError',
+          actionIndex: i,
+          totalActions: requiredActions.length,
+        },
+      };
+
+      // Log with appropriate prefix based on tool type
+      // Log to BOTH Winston (files) and Sentry (monitoring)
+      if (isMCPTool) {
+        if (isSchemaError) {
+          const message = `[MCP][${serverName}][${currentAction.tool}][User: ${userId}] Schema validation error - Tool input did not match expected schema`;
+          logger.error(message, errorContext);
+          sentryLogger.error(message, errorContext);
+        } else {
+          const message = `[MCP][${serverName}][${currentAction.tool}][User: ${userId}] Tool execution error`;
+          logger.error(message, errorContext);
+          sentryLogger.error(message, errorContext);
+        }
+      } else {
+        if (isSchemaError) {
+          const message = `[Tool Schema Validation][${currentAction.tool}][User: ${userId}] Tool input did not match expected schema`;
+          logger.error(message, errorContext);
+          sentryLogger.error(message, errorContext);
+        } else {
+          logger.error(
+            `tool_call_id: ${currentAction.toolCallId} | Error processing tool ${currentAction.tool}`,
+            error,
+          );
+        }
+      }
+
       return {
         tool_call_id: currentAction.toolCallId,
         output: `Error processing tool ${currentAction.tool}: ${redactMessage(error.message, 256)}`,
