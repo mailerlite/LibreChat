@@ -1,50 +1,16 @@
 ---
+name: Build And Push to GCR
+
 on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+*"
 
-name: Build
-
-env:
-  DOCKER_REGISTRY: ${{ secrets.DOCKER_REGISTRY }}
-  DOCKER_REGISTRY_IMAGE: ${{ secrets.DOCKER_REGISTRY_IMAGE }}
-  GOOGLE_PROJECT: ${{ secrets.GOOGLE_PROJECT }}
-  GOOGLE_ZONE: ${{ secrets.GOOGLE_ZONE }}
-  GOOGLE_SERVICE_KEY: ${{ secrets.GOOGLE_SERVICE_KEY_HUB }}
-
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@master
-        with:
-          install: true
-
-      - name: Cache Docker layers
-        uses: actions/cache@v4
-        with:
-          path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-multi-buildx-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-multi-buildx
-
-      - uses: mailerlite/gcloud-setup-deploy-action@v3.1.0
-        env:
-          GOOGLE_APPLICATION_CREDENTIALS: /tmp/key.json
-          USE_GKE_GCLOUD_AUTH_PLUGIN: True
-        with:
-          service_account_key: ${{ env.GOOGLE_SERVICE_KEY }}
-          project: ${{ env.GOOGLE_PROJECT }}
-          zone: ${{ env.GOOGLE_ZONE }}
-          docker_slug: ${{ env.DOCKER_REGISTRY_IMAGE }}
-          docker_file: "Dockerfile"
-          docker_build_extra: "--load --cache-from=type=local,src=/tmp/.buildx-cache --cache-to=type=local,mode=max,dest=/tmp/.buildx-cache-new"
-
-      - name: Move cache
-        run: |
-          rm -rf /tmp/.buildx-cache
-          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+    uses: mailerlite/workflows/.github/workflows/build_docker.yaml@main
+    with:
+      IMAGE_NAME: librechat
+      SLACK_NOTIFY: false
+    secrets:
+      GOOGLE_SERVICE_KEY: ${{ secrets.GOOGLE_SERVICE_KEY_HUB }}
